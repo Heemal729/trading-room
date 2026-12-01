@@ -1,11 +1,15 @@
 {
   "indices": [
-    { "symbol": "SPX", "name": "S&P 500", "close_lvl": 5800.1, "chg_pct": 0.42, "from_high_pct": -3.1, "above_ma200": true }
-  ],
-  "rates": [
-    { "name": "US10Y", "yield_pct": 4.12, "chg_bp": -3 }
+    { "symbol": "SPY", "name": "S&P 500 (SPY)", "close_lvl": 580.1, "chg_pct": 0.42, "from_high_200d_pct": -3.1, "above_ma200": true }
   ],
   "fx": [
     { "pair": "USDKRW", "rate_lvl": 1385.2, "chg_pct": 0.15 }
+  ],
+  "commodities": [
+    { "name": "WTI (USO)", "price_lvl": 71.3, "chg_pct": -1.2 }
+  ],
+  "sectors": [
+    { "name": "반도체 (SOXX)", "chg_pct": 1.8 },
+    { "name": "필수소비재 (XLP)", "chg_pct": null }
   ]
 }

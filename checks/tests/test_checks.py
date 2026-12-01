@@ -58,6 +58,62 @@ class NumbersMatchTest(unittest.TestCase):
         self.assertIn("meta", codes(out))
 
 
+def run_post(mod, body: str, *extra: str) -> tuple[int, str]:
+    """2026-10-20 날짜의 임시 글을 만들어 검사한다 (가짜 데이터 fixtures/data 사용)."""
+    with tempfile.TemporaryDirectory() as d:
+        post = Path(d) / "2026-10-20-risk-market-paths.md"
+        post.write_text(
+            "---\ntitle: 'x'\ndate: 2026-10-20\ndesk: 'Risk'\naiDrafted: true\n"
+            "reviewedBy: '구동섭'\ndescription: 'x'\n---\n\n" + body,
+            encoding="utf-8",
+        )
+        return run(mod, "--data-root", str(DATA), *extra, str(post))
+
+
+class RiskMarketPathsTest(unittest.TestCase):
+    """계약 v2의 risk.json·market.json 키경로를 numbers_match가 읽는지 (가짜 값 fixture)."""
+
+    def test_v2_paths_resolve(self):
+        body = (
+            "단일종목 비중 18.2%<!--risk.limits[id=single_name_max].value_pct-->, "
+            "한도 20.0%<!--risk.limits[id=single_name_max].limit_pct-->, 주의.\n"
+            "사전 추정 VaR(95%<!--risk.ex_ante.var.conf_pct-->, 1일): "
+            "holdings_historical 250일 -9.8%<!--risk.ex_ante.var.var_pct-->, "
+            "60일 -12.0%<!--risk.ex_ante.var_variants[method=holdings_historical].var_pct-->, "
+            "holdings_ewma(λ 0.94<!--risk.ex_ante.var_variants[method=holdings_ewma].lambda_x-->) "
+            "-13.1%<!--risk.ex_ante.var_variants[method=holdings_ewma].var_pct-->.\n"
+            "같은 값을 다른 선택자로: -12.0%<!--risk.ex_ante.var_variants[window_days=60].var_pct-->, "
+            "-13.1%<!--risk.ex_ante.var_variants[1].var_pct-->.\n"
+            "전일 EWMA -12.9%<!--risk.prev.ex_ante.var_variants[method=holdings_ewma].var_pct-->.\n"
+            "실현 변동성 18.3%<!--risk.vol.realized_20d_pct-->, 낙폭 창 30일.\n"
+            "반도체(SOXX) 1.8%<!--market.sectors[name=반도체 (SOXX)].chg_pct-->, "
+            "WTI(USO) -1.2%<!--market.commodities[name=WTI (USO)].chg_pct-->, "
+            "환율 1,385.2원<!--market.fx[pair=USDKRW].rate_lvl-->, "
+            "S&P 500(SPY) 200일 고점 대비 -3.1%<!--market.indices[symbol=SPY].from_high_200d_pct-->.\n"
+        )
+        code, out = run_post(numbers_match, body)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(codes(out), [], out)
+
+    def test_v2_path_errors(self):
+        body = (
+            "없는 방법 -13.1%<!--risk.ex_ante.var_variants[method=holdings_garch].var_pct-->.\n"  # key
+            "60일 -12.5%<!--risk.ex_ante.var_variants[method=holdings_historical].var_pct-->.\n"  # mismatch
+            "전일 60일 -11.0%<!--risk.prev.ex_ante.var_variants[method=holdings_historical].var_pct-->.\n"  # null 값
+            "필수소비재 0.3%<!--market.sectors[name=필수소비재 (XLP)].chg_pct-->.\n"  # null 값
+            "금리 4.12%<!--market.rates[0].yield_pct-->.\n"  # v2에서 삭제 → key
+            "λ 0.94 표기.\n"  # 출처 없는 숫자
+            "200거래일 고점 대비 -3.1%<!--market.indices[0].from_high_200d_pct-->.\n"  # 200이 출처 없는 숫자
+        )
+        code, out = run_post(numbers_match, body)
+        self.assertEqual(code, 1, out)
+        found = codes(out)
+        self.assertEqual(found.count("key"), 2, out)
+        self.assertEqual(found.count("mismatch"), 3, out)  # 값 불일치 1 + null 인용 2
+        self.assertEqual(found.count("no-source"), 2, out)  # 0.94, 200
+        self.assertIn("숫자가 아님", out)
+
+
 class ContentLintTest(unittest.TestCase):
     def test_pass_post(self):
         code, out = run(content_lint, "--data-root", str(DATA), str(PASS_POST))
