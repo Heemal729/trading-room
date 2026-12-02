@@ -13,7 +13,12 @@
 - 공개 여부는 data/daily/<글 날짜>/meta.json으로, 그 폴더가 없으면 가장 최근 meta.json으로 판단한다.
   meta.json이 하나도 없으면 공개 전으로 본다. 구축기는 운용 숫자 없이 쓰면 된다.
 
-사용법: python checks/content_lint.py [글.md ...] [--files-from 목록.txt] [--data-root DIR]
+날짜 접두사 출처 주석(<!--2026-11-24/pnl.…-->, 주간 글)은 그 날짜의 meta.json으로 공개 여부를 본다.
+
+--rehearsal: 로컬 리허설 전용(/weekly-report). 공개 전 숫자(pre-public) ERROR만 WARN으로 낮춘다.
+  다른 규칙은 그대로다. CI 워크플로에는 절대 넣지 않는다(checks/tests가 막는다).
+
+사용법: python checks/content_lint.py [글.md ...] [--files-from 목록.txt] [--data-root DIR] [--rehearsal]
 글을 지정하지 않으면 blog/src/content 아래 글 전부를 본다.
 """
 from __future__ import annotations
@@ -59,7 +64,7 @@ ADVICE = [
 # ~~취소~~(두 개짜리)와 \~(이스케이프)는 세지 않는다
 SINGLE_TILDE = re.compile(r"(?<![~\\])~(?!~)")
 # 계좌 운용 숫자의 출처 파일. market.json(시장 지표)은 공개 전에도 쓸 수 있다.
-ACCOUNT_KEY_RE = re.compile(r"^\s*(?:pnl|positions|trades|risk)[.\[]")
+ACCOUNT_KEY_RE = re.compile(r"^\s*(?:(\d{4}-\d{2}-\d{2})/)?(?:pnl|positions|trades|risk)[.\[]")
 ACCOUNT_WORD_RE = re.compile(r"수익률|손익|비중|기여")
 PCT_NUM_RE = re.compile(rf"{NUM}\s?(?:%p|%|bps|bp)")
 
@@ -107,17 +112,37 @@ def lint_frontmatter(post, report: Report) -> None:
             report.add("ERROR", path, at["date"], "date", f"date({fm['date']})와 파일명 날짜({post.date})가 다름")
 
 
-def lint_pre_public(post, data_root: Path, report: Report) -> None:
-    reason = pre_public_for_post(post.date, data_root)
-    if reason is None:
-        return
+def lint_pre_public(post, data_root: Path, report: Report, rehearsal: bool = False) -> None:
+    """공개 전 운용 숫자. 날짜 접두사가 붙은 출처는 그 날짜로 판단한다.
+
+    rehearsal=True(로컬 리허설 전용)면 pre-public ERROR를 WARN으로 낮춘다. 다른 규칙은 그대로다.
+    """
+    reasons: dict[str | None, str | None] = {}
+
+    def why(d: str | None) -> str | None:
+        if d not in reasons:
+            reasons[d] = pre_public_for_post(d, data_root)
+        return reasons[d]
+
+    level = "WARN" if rehearsal else "ERROR"
+    tag = "[리허설] " if rehearsal else ""
+    reason = why(post.date)
     targets = [(post.fm_lines[k], str(post.frontmatter[k])) for k in ("title", "description") if k in post.frontmatter]
     targets += post.body
     for lineno, raw in targets:
         keys = [c.group(1).strip() for c in COMMENT_RE.finditer(mask(raw, keep_comments=True))]
-        account = [k for k in keys if ACCOUNT_KEY_RE.match(k)]
-        if account:
-            report.add("ERROR", post.path, lineno, "pre-public", f"공개 전 글에 운용 숫자({', '.join(account)}): {reason}")
+        bad = []
+        for k in keys:
+            m = ACCOUNT_KEY_RE.match(k)
+            if m:
+                r = why(m.group(1) or post.date)
+                if r:
+                    bad.append((k, r))
+        if bad:
+            report.add(level, post.path, lineno, "pre-public",
+                       f"{tag}공개 전 운용 숫자({', '.join(k for k, _ in bad)}): {bad[0][1]}")
+            continue
+        if reason is None:
             continue
         scan = mask(raw)
         if ACCOUNT_WORD_RE.search(scan) and PCT_NUM_RE.search(scan):
@@ -152,14 +177,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--files-from")
     ap.add_argument("--content-root", default=str(CONTENT_ROOT))
     ap.add_argument("--data-root", default=str(DATA_ROOT))
+    ap.add_argument("--rehearsal", action="store_true",
+                    help="로컬 리허설 전용: 공개 전 숫자(pre-public)를 ERROR 대신 WARN으로. CI에서 쓰지 않는다")
     a = ap.parse_args(argv)
     paths = collect_paths(a.paths, a.files_from, Path(a.content_root))
     report = Report()
+    if a.rehearsal:
+        print("content_lint: --rehearsal — 공개 전 숫자를 WARN으로 낮춤. 이 결과로 게시하지 않는다.")
     for p in paths:
         post = load_post(p)
         lint_frontmatter(post, report)
         lint_text(post, report)
-        lint_pre_public(post, Path(a.data_root), report)
+        lint_pre_public(post, Path(a.data_root), report, rehearsal=a.rehearsal)
     return report.finish("content_lint", len(paths))
 
 

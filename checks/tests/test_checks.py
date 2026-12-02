@@ -19,7 +19,9 @@ sys.path.insert(0, str(HERE.parent))
 import content_lint  # noqa: E402
 import data_guard  # noqa: E402
 import numbers_match  # noqa: E402
+import week_check  # noqa: E402
 
+REPO = HERE.parent.parent
 FIX = HERE / "fixtures"
 DATA = FIX / "data" / "daily"
 PASS_POST = FIX / "content" / "journal" / "2026-10-20-fixture-pass.md"
@@ -248,6 +250,148 @@ class DataGuardTest(unittest.TestCase):
         code, out = run(data_guard, "--data-root", str(DATA), "data/daily/notes.json")
         self.assertEqual(code, 1, out)
         self.assertEqual(codes(out), ["data-path"], out)
+
+
+def temp_post(d: str, name: str, body: str, collection: str = "journal") -> Path:
+    folder = Path(d) / collection
+    folder.mkdir(parents=True, exist_ok=True)
+    post = folder / name
+    date = name[:10]
+    post.write_text(
+        f"---\ntitle: 'x'\ndate: {date}\ndesk: 'PnL'\naiDrafted: true\n"
+        f"reviewedBy: '구동섭'\ndescription: 'x'\n---\n\n{body}",
+        encoding="utf-8",
+    )
+    return post
+
+
+class DatedKeyTest(unittest.TestCase):
+    """주간 글의 날짜 접두사 출처 주석 <!--YYYY-MM-DD/키경로-->."""
+
+    def test_dated_key_resolves_in_that_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            post = temp_post(d, "2026-10-21-weekly-report.md",
+                             "월요일 -0.84%<!--2026-10-20/pnl.day.total_pct-->, 화요일 1.11%<!--pnl.day.total_pct-->.\n")
+            code, out = run(numbers_match, "--data-root", str(DATA), str(post))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(codes(out), [], out)
+
+    def test_dated_key_mismatch_and_range(self):
+        with tempfile.TemporaryDirectory() as d:
+            post = temp_post(d, "2026-10-21-weekly-report.md",
+                             "틀린 값 -0.85%<!--2026-10-20/pnl.day.total_pct-->.\n"
+                             "범위 밖 1.0%<!--2026-10-13/pnl.day.total_pct-->.\n"
+                             "글 날짜 뒤 1.0%<!--2026-10-22/pnl.day.total_pct-->.\n")
+            code, out = run(numbers_match, "--data-root", str(DATA), str(post))
+        self.assertEqual(code, 1, out)
+        found = codes(out)
+        self.assertEqual(found.count("mismatch"), 1, out)
+        self.assertEqual(found.count("date-range"), 2, out)
+
+    def test_dated_key_checks_that_days_pre_public(self):
+        """글 날짜(10-20)는 공개 후여도, 접두사 날짜(10-21)가 공개 전이면 막는다."""
+        with tempfile.TemporaryDirectory() as d:
+            post = temp_post(d, "2026-10-20-x.md", "1.11%<!--2026-10-21/pnl.day.total_pct-->\n")
+            code, out = run(content_lint, "--data-root", str(DATA), str(post))
+        self.assertEqual(code, 1, out)
+        self.assertIn("pre-public", codes(out), out)
+
+
+class RehearsalFlagTest(unittest.TestCase):
+    """--rehearsal 은 로컬 리허설 전용: pre-public ERROR만 WARN으로 낮춘다."""
+
+    BODY = "화요일 1.11%<!--pnl.day.total_pct-->.\n"  # 2026-10-21 은 공개 전 fixture
+
+    def test_without_flag_pre_public_is_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            post = temp_post(d, "2026-10-21-weekly-report.md", self.BODY)
+            code, out = run(content_lint, "--data-root", str(DATA), str(post))
+        self.assertEqual(code, 1, out)
+        self.assertIn("pre-public", codes(out), out)
+
+    def test_flag_downgrades_only_pre_public(self):
+        with tempfile.TemporaryDirectory() as d:
+            post = temp_post(d, "2026-10-21-weekly-report.md", self.BODY)
+            code, out = run(content_lint, "--data-root", str(DATA), "--rehearsal", str(post))
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("pre-public", codes(out), out)
+            self.assertIn("pre-public", codes(out, "WARN"), out)
+            money = temp_post(d, "2026-10-21-money.md", self.BODY + "평가액 $1,240 였다.\n")
+            code, out = run(content_lint, "--data-root", str(DATA), "--rehearsal", str(money))
+        self.assertEqual(code, 1, out)
+        self.assertIn("money-usd", codes(out), out)  # 다른 규칙은 그대로 ERROR
+
+    def test_ci_workflows_never_use_rehearsal(self):
+        workflows = sorted((REPO / ".github" / "workflows").glob("*.y*ml"))
+        self.assertTrue(workflows, "워크플로 파일을 찾지 못함")
+        for wf in workflows:
+            self.assertNotIn("--rehearsal", wf.read_text(encoding="utf-8"), wf.name)
+        checks_yml = (REPO / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
+        self.assertIn("checks/content_lint.py", checks_yml)  # 검사 자체는 CI에 그대로 있다
+
+
+class WeekCheckTest(unittest.TestCase):
+    """주간 데이터 상태: 휴장일과 누락일 구분, stale, 공개 여부, 기본 주 선택."""
+
+    def make(self, d: str, days: list[str], public_inception: str | None = None, stale: str | None = None) -> Path:
+        root = Path(d)
+        for day in days:
+            (root / day).mkdir(parents=True)
+            notes = [] if public_inception else ["pre_public"]
+            meta = {"date": day, "stale": day == stale, "public_inception": public_inception, "notes": notes}
+            (root / day / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return root
+
+    THANKSGIVING = ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27"]
+
+    def test_holiday_is_not_missing_and_pre_public_is_rehearsal(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, self.THANKSGIVING)
+            res = week_check.check_week(week_check.pick_week("2026-11-27", root, week_check.load_holidays()), root)
+        self.assertEqual(res["holidays"], ["2026-11-26"])
+        self.assertEqual(res["missing"], [])
+        self.assertEqual(res["mode"], "rehearsal")
+
+    def test_public_week(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, self.THANKSGIVING, public_inception="2026-11-02")
+            code, out = run(week_check, "2026-11-27", "--data-root", str(root))
+        self.assertEqual(code, 0, out)
+        self.assertIn("모드: public", out)
+
+    def test_week_straddling_inception_is_rehearsal(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, self.THANKSGIVING, public_inception="2026-11-25")
+            res = week_check.check_week(week_check.pick_week("2026-11-27", root, week_check.load_holidays()), root)
+        self.assertEqual(res["pre_public"], ["2026-11-23", "2026-11-24"])
+        self.assertEqual(res["mode"], "rehearsal")
+
+    def test_missing_or_stale_day_is_no_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, ["2026-11-23", "2026-11-25", "2026-11-27"])
+            code, out = run(week_check, "2026-11-27", "--data-root", str(root))
+        self.assertEqual(code, 1, out)
+        self.assertIn("누락: 2026-11-24", out)
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, self.THANKSGIVING, stale="2026-11-24")
+            code, out = run(week_check, "2026-11-27", "--data-root", str(root))
+        self.assertEqual(code, 1, out)
+        self.assertIn("모드: no-data", out)
+
+    def test_default_picks_latest_complete_week(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, self.THANKSGIVING + ["2026-11-30"])  # 11-30(월)만 있는 주는 미완결
+            days = week_check.pick_week(None, root, week_check.load_holidays())
+        self.assertEqual(days[-1].isoformat(), "2026-11-27")
+
+    def test_bad_last_day_or_unknown_year(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make(d, self.THANKSGIVING)
+            code, out = run(week_check, "2026-11-26", "--data-root", str(root))  # 휴장일
+            self.assertEqual(code, 2, out)
+            code, out = run(week_check, "2031-01-10", "--data-root", str(root))  # 표에 없는 해
+            self.assertEqual(code, 2, out)
+            self.assertIn("휴장일 표", out)
 
 
 if __name__ == "__main__":

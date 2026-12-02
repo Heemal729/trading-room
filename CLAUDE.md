@@ -41,6 +41,21 @@
 
 구축기(buildlog)는 데이터가 필요 없다. 1·2를 건너뛰고 운영자 메모로 3부터 한다.
 
+### 주간 보고: `/weekly-report [주의 마지막 미국 거래일]` (`.claude/commands/weekly-report.md`)
+1. `checks/week_check.py`로 그 주 거래일·누락일·stale·공개 기준일을 확인한다(휴장일은 `checks/nyse_holidays.txt`).
+   누락·stale이면 규칙 7.
+2. `pnl-desk` → `risk-desk` → `research-desk` → `strategy-desk` 순서로 호출한다. 데스크는 파일을 쓰지 않고 반환하고,
+   메인 세션이 반환 전문을 `drafts/weekly/<날짜>/`에 그대로 저장한다.
+3. `editor` draft 모드가 데스크 반환만으로 주간 글을 쓴다. 글 날짜는 그 주의 마지막 미국 거래일, 컬렉션은 `journal`.
+4. `checks/numbers_match.py`·`checks/content_lint.py` → `compliance`(현재 시각과 함께). 주간 보고는 판정이 3회 FAIL이면
+   멈추고 보고한다(일반 글의 2회 규칙 대신).
+5. 모드:
+   - 리허설: 그 주에 공개 전 날이 하나라도 있으면 리허설이다. `drafts/`에만 남기고 커밋·PR을 하지 않는다.
+   - 공개: 그 주 `data/daily` 폴더, 글, 판정 파일을 한 브랜치에 커밋하고 PR을 연다. 머지는 운영자가 한다.
+- 주간 글은 같은 주의 다른 날 값을 날짜 접두사 출처 주석으로 인용한다: `-0.84%<!--2026-11-24/pnl.day.total_pct-->`.
+  접두사는 글 날짜와 같거나 그 전 6일 안만 된다. 공개 여부는 접두사 날짜로 판단한다.
+- `content_lint.py --rehearsal`은 리허설 전용 로컬 플래그다(공개 전 숫자 ERROR만 WARN으로). CI에는 넣지 않는다.
+
 ## 디렉터리
 ```
 blog/src/content/{journal,market,buildlog}/   게시 글
@@ -50,6 +65,7 @@ desks/outputs/YYYY-MM-DD/                     데스크 산출물·컴플라이�
 desks/outputs/strategy/                       전략 노트, rejected.md
 desks/outputs/committee/                      주간 투자위원회 회의록
 checks/                                       검증 스크립트
+drafts/weekly/YYYY-MM-DD/                     주간 보고 데스크 반환·리허설 초안 (git 제외, 커밋하지 않는다)
 ```
 
 ## frontmatter
