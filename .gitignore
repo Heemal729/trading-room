@@ -8,6 +8,9 @@
 # 원천 데이터(가공 전) — 커밋하지 않는다
 data/raw/
 
+# /weekly-report 리허설·데스크 반환 (공개 전 숫자 포함) — 커밋하지 않는다
+drafts/
+
 # node
 node_modules/
 

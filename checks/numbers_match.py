@@ -8,6 +8,8 @@
 
 키경로 문법: <파일>.<키>... 배열은 [0] 또는 [symbol=SPX]
   예) pnl.day.total_pct, market.indices[0].chg_pct, pnl.contrib[symbol=SOXL].contrib_bp
+날짜 접두사(주간 글): <YYYY-MM-DD>/<키경로> 는 그 날짜 폴더에서 찾는다. 글 날짜와 같거나
+  그 전 6일 안(같은 주)만 허용한다. 예) 2026-11-24/pnl.day.total_pct
 
 사용법: python checks/numbers_match.py [글.md ...] [--files-from 목록.txt] [--data-root DIR]
 글을 지정하지 않으면 blog/src/content 아래 글 전부를 본다.
@@ -38,6 +40,24 @@ COUNT_SUFFIX_RE = re.compile(
 )
 UNIT_RE = re.compile(r"^(?:%p|%|bps|bp|pt|p|x|배|원)?")  # 원: 환율 수준값(1,385.2원)
 KEY_RE = re.compile(r"^[a-z_]+(?:\.[A-Za-z_][A-Za-z0-9_]*|\.\d+|\[\d+\]|\[[A-Za-z_]+=[^\]]+\])+$")
+DATED_KEY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})/(.+)$")
+WEEK_SPAN_DAYS = 6  # 날짜 접두사는 글 날짜와 같거나 그 전 6일 안(같은 주)만
+
+
+def split_key(key: str) -> tuple[str | None, str] | None:
+    """(날짜 접두사 또는 None, 키경로). 출처 주석 형식이 아니면 None."""
+    m = DATED_KEY_RE.match(key)
+    date, rest = (m.group(1), m.group(2)) if m else (None, key)
+    return (date, rest) if KEY_RE.match(rest) else None
+
+
+def date_in_week(ref: str, post_date: str) -> bool:
+    from datetime import date as _d
+    try:
+        r, p = _d.fromisoformat(ref), _d.fromisoformat(post_date)
+    except ValueError:
+        return False
+    return 0 <= (p - r).days <= WEEK_SPAN_DAYS
 STEP_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)|\.(\d+)|\[(\d+)\]|\[([A-Za-z_]+)=([^\]]+)\]")
 
 _MISSING = object()
@@ -104,7 +124,7 @@ def check_post(path: Path, data_root: Path, report: Report) -> None:
     date = post.date
     data_dir = data_root / date if date else None
     cache: dict[Path, object] = {}
-    meta_checked = False
+    meta_checked: set[str] = set()
 
     for lineno, raw in post.body:
         kc = mask(raw, keep_comments=True)
@@ -150,20 +170,28 @@ def check_post(path: Path, data_root: Path, report: Report) -> None:
             if key == "memo":
                 report.add("WARN", path, lineno, "memo", f"운영자 메모 숫자(대조 안 함): {shown}")
                 continue
-            if not KEY_RE.match(key):
+            parts = split_key(key)
+            if parts is None:
                 report.add("ERROR", path, lineno, "bad-key", f"출처 주석 형식이 아님: <!--{key}-->")
                 continue
             if data_dir is None:
                 report.add("ERROR", path, lineno, "no-date", "파일명에서 날짜를 읽을 수 없어 데이터 폴더를 찾지 못함")
                 continue
-            if not meta_checked:
-                meta_checked = True
-                meta, err = resolve(data_dir, "meta.stale", cache)
+            ref_date, key_path = parts
+            if ref_date is not None and not date_in_week(ref_date, date):
+                report.add("ERROR", path, lineno, "date-range",
+                           f"<!--{key}-->: 날짜 접두사는 글 날짜 {date}와 같거나 그 전 {WEEK_SPAN_DAYS}일 안이어야 함")
+                continue
+            day = ref_date or date
+            day_dir = data_root / day
+            if day not in meta_checked:
+                meta_checked.add(day)
+                meta, err = resolve(day_dir, "meta.stale", cache)
                 if err:
-                    report.add("ERROR", path, lineno, "meta", f"meta.json 확인 실패({err}). 규칙 7: 데이터 없음")
+                    report.add("ERROR", path, lineno, "meta", f"{day} meta.json 확인 실패({err}). 규칙 7: 데이터 없음")
                 elif meta is not False:
-                    report.add("ERROR", path, lineno, "stale", f"meta.json stale={meta}. 규칙 7: 데이터가 오래됨")
-            value, err = resolve(data_dir, key, cache)
+                    report.add("ERROR", path, lineno, "stale", f"{day} meta.json stale={meta}. 규칙 7: 데이터가 오래됨")
+            value, err = resolve(day_dir, key_path, cache)
             if err:
                 report.add("ERROR", path, lineno, "key", f"<!--{key}-->: {err}")
                 continue
@@ -173,7 +201,7 @@ def check_post(path: Path, data_root: Path, report: Report) -> None:
                 report.add(level, path, lineno, "mismatch" if level == "ERROR" else "sign", f"<!--{key}-->: {msg}")
 
         for pos, key in comments.items():
-            if pos not in used and (key == "memo" or KEY_RE.match(key)):
+            if pos not in used and (key == "memo" or split_key(key) is not None):
                 report.add("WARN", path, lineno, "dangling", f"앞에 숫자가 없는 출처 주석: <!--{key}-->")
 
 
